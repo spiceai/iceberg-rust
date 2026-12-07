@@ -2064,7 +2064,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_oauth_token_is_renewed_before_it_expires() {
+    async fn test_oauth_token_is_renewed_once_due() {
         async fn token_mock(server: &mut ServerGuard, token: &str, expires_in: u64) -> Mock {
             server
                 .mock("POST", "/v1/oauth/tokens")
