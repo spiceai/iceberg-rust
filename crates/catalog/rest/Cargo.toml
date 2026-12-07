@@ -59,7 +59,7 @@ mockito = { workspace = true }
 # `stream` lets tests build a streaming body to exercise HttpRequestBody::Streaming;
 # `rustls` lets the ignored AWS Glue end-to-end test reach an HTTPS endpoint.
 reqwest = { workspace = true, features = ["stream", "rustls"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 wiremock = "=0.6.4"
 
 [lints]
