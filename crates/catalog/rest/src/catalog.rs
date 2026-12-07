@@ -1783,6 +1783,7 @@ mod tests {
     use std::fs::File;
     use std::io::BufReader;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use chrono::{TimeZone, Utc};
     use iceberg::io::LocalFsStorageFactory;
@@ -2060,6 +2061,63 @@ mod tests {
         oauth_mock.assert_async().await;
         config_mock.assert_async().await;
         assert_eq!(token, Some("ey000000000000".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_oauth_token_is_renewed_once_due() {
+        async fn token_mock(server: &mut ServerGuard, token: &str, expires_in: u64) -> Mock {
+            server
+                .mock("POST", "/v1/oauth/tokens")
+                .with_body(format!(
+                    r#"{{"access_token": "{token}", "token_type": "Bearer", "expires_in": {expires_in}}}"#
+                ))
+                .expect(1)
+                .create_async()
+                .await
+        }
+        async fn list_ns_mock(server: &mut ServerGuard, token: &str, hits: usize) -> Mock {
+            server
+                .mock("GET", "/v1/namespaces")
+                .match_header("authorization", format!("Bearer {token}").as_str())
+                .with_body(r#"{"namespaces": []}"#)
+                .expect(hits)
+                .create_async()
+                .await
+        }
+
+        let mut server = Server::new_async().await;
+        let first_token = token_mock(&mut server, "tok-1", 1).await;
+        let config_mock = create_config_mock(&mut server).await;
+        let listed_with_first = list_ns_mock(&mut server, "tok-1", 2).await;
+
+        let catalog = session_catalog(
+            RestCatalogConfig::builder()
+                .uri(server.url())
+                .props(HashMap::from([(
+                    "credential".to_string(),
+                    "client1:secret1".to_string(),
+                )]))
+                .build(),
+        );
+        let context = SessionContext::empty();
+        let list = || catalog.list_namespaces(&context, None);
+
+        // Before its renewal time, the token is reused.
+        list().await.unwrap();
+        list().await.unwrap();
+        first_token.assert_async().await;
+        listed_with_first.assert_async().await;
+        first_token.remove_async().await;
+        listed_with_first.remove_async().await;
+
+        let second_token = token_mock(&mut server, "tok-2", 3600).await;
+        let listed_with_second = list_ns_mock(&mut server, "tok-2", 1).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        list().await.unwrap();
+
+        second_token.assert_async().await;
+        listed_with_second.assert_async().await;
+        config_mock.assert_async().await;
     }
 
     #[tokio::test]
