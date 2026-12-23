@@ -23,8 +23,10 @@ use std::vec;
 
 use datafusion::arrow::array::{Array, StringArray, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::execution::context::SessionContext;
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use datafusion::prelude::SessionConfig;
 use expect_test::expect;
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
@@ -35,7 +37,7 @@ use iceberg::test_utils::check_record_batches;
 use iceberg::{
     Catalog, CatalogBuilder, MemoryCatalog, NamespaceIdent, Result, TableCreation, TableIdent,
 };
-use iceberg_datafusion::IcebergCatalogProvider;
+use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
 use tempfile::TempDir;
 
 fn temp_path() -> String {
@@ -944,5 +946,148 @@ async fn test_insert_into_partitioned() -> Result<()> {
         "Expected partition directory: {clothing_path}"
     );
 
+    Ok(())
+}
+
+/// Creates `name` partitioned by identity on `category`, and returns a session that reads and
+/// writes it as `catalog.<namespace>.<name>` with `target_partitions` partitions.
+async fn partitioned_table_session(
+    namespace: &str,
+    name: &str,
+    target_partitions: usize,
+) -> Result<(SessionContext, Arc<dyn Catalog>, TableIdent)> {
+    let iceberg_catalog = get_iceberg_catalog().await;
+    let namespace = NamespaceIdent::new(namespace.to_string());
+    set_test_namespace(&iceberg_catalog, &namespace).await?;
+
+    let schema = Schema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            NestedField::optional(2, "category", Type::Primitive(PrimitiveType::String)).into(),
+        ])
+        .build()?;
+    let partition_spec = UnboundPartitionSpec::builder()
+        .with_spec_id(0)
+        .add_partition_field(2, "category", Transform::Identity)?
+        .build();
+    let creation = TableCreation::builder()
+        .name(name.to_string())
+        .location(temp_path())
+        .schema(schema)
+        .partition_spec(partition_spec)
+        .properties(HashMap::new())
+        .build();
+    iceberg_catalog.create_table(&namespace, creation).await?;
+
+    let client: Arc<dyn Catalog> = Arc::new(iceberg_catalog);
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new().with_target_partitions(target_partitions),
+    );
+    ctx.register_catalog(
+        "catalog",
+        Arc::new(IcebergCatalogProvider::try_new(client.clone()).await?),
+    );
+    let table_ident = TableIdent::new(namespace, name.to_string());
+    Ok((ctx, client, table_ident))
+}
+
+async fn rows(ctx: &SessionContext, sql: &str) -> String {
+    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    pretty_format_batches(&batches).unwrap().to_string()
+}
+
+/// The scan declares `Partitioning::Hash` for an identity-partitioned table, so the join
+/// repartitions only the other side. Rows are lost if the scan's bucketing and DataFusion's
+/// repartition hash disagree.
+#[tokio::test]
+async fn test_identity_partitioned_scan_joins_repartitioned_input() -> Result<()> {
+    let (ctx, _, _) = partitioned_table_session("test_bucketed_join", "t", 3).await?;
+    rows(
+        &ctx,
+        "CREATE TABLE source AS \
+         SELECT CAST(value AS INT) AS id, arrow_cast(concat('c', value % 20), 'Utf8') AS category \
+         FROM generate_series(0, 99)",
+    )
+    .await;
+    rows(
+        &ctx,
+        "INSERT INTO catalog.test_bucketed_join.t SELECT * FROM source",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE TABLE other AS SELECT arrow_cast(concat('c', value), 'Utf8') AS category \
+         FROM generate_series(0, 19)",
+    )
+    .await;
+    rows(
+        &ctx,
+        "SET datafusion.optimizer.hash_join_single_partition_threshold = 0",
+    )
+    .await;
+    rows(
+        &ctx,
+        "SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 0",
+    )
+    .await;
+
+    let sql = "SELECT count(*) AS n \
+               FROM catalog.test_bucketed_join.t t JOIN other ON t.category = other.category";
+    let plan = rows(&ctx, &format!("EXPLAIN FORMAT INDENT {sql}")).await;
+    assert!(plan.contains("mode=Partitioned"), "{plan}");
+    assert_eq!(
+        plan.matches("RepartitionExec: partitioning=Hash").count(),
+        1,
+        "only the side that is not bucketed is repartitioned:\n{plan}"
+    );
+
+    expect![[r#"
+        +-----+
+        | n   |
+        +-----+
+        | 100 |
+        +-----+"#]]
+    .assert_eq(&rows(&ctx, sql).await);
+    Ok(())
+}
+
+/// A provider pinned to a snapshot keeps reading it after later commits.
+#[tokio::test]
+async fn test_pinned_snapshot_is_read_after_later_commits() -> Result<()> {
+    let (ctx, client, table_ident) =
+        partitioned_table_session("test_pinned_snapshot", "t", 3).await?;
+    let insert = "INSERT INTO catalog.test_pinned_snapshot.t VALUES";
+    rows(&ctx, &format!("{insert} (1, 'a'), (2, 'b')")).await;
+    let pinned = client
+        .load_table(&table_ident)
+        .await?
+        .metadata()
+        .current_snapshot_id();
+    assert!(pinned.is_some());
+    rows(&ctx, &format!("{insert} (3, 'a'), (4, 'c')")).await;
+
+    let provider =
+        IcebergTableProvider::try_new(client, table_ident.namespace().clone(), table_ident.name())
+            .await?;
+    ctx.register_table("current", Arc::new(provider.clone()))
+        .unwrap();
+    ctx.register_table("pinned", Arc::new(provider.with_snapshot_id(pinned)))
+        .unwrap();
+
+    for (table, expected) in [("pinned", "1,2"), ("current", "1,2,3,4")] {
+        let ids = rows(
+            &ctx,
+            &format!("SELECT string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) AS ids FROM {table}"),
+        )
+        .await;
+        assert!(ids.contains(&format!("| {expected} ")), "{table}:\n{ids}");
+    }
+    let filtered = rows(
+        &ctx,
+        "SELECT count(*) AS n FROM pinned WHERE category = 'a'",
+    )
+    .await;
+    assert!(filtered.contains("| 1 |"), "{filtered}");
     Ok(())
 }
