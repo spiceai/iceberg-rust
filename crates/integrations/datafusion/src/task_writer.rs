@@ -21,7 +21,6 @@
 //! of RecordBatch data to Iceberg tables.
 
 use datafusion::arrow::array::RecordBatch;
-use iceberg::Result;
 use iceberg::arrow::{PROJECTED_PARTITION_VALUE_COLUMN, RecordBatchPartitionSplitter};
 use iceberg::spec::{DataFile, PartitionSpecRef, SchemaRef};
 use iceberg::writer::IcebergWriterBuilder;
@@ -29,6 +28,7 @@ use iceberg::writer::partitioning::PartitioningWriter;
 use iceberg::writer::partitioning::clustered_writer::ClusteredWriter;
 use iceberg::writer::partitioning::fanout_writer::FanoutWriter;
 use iceberg::writer::partitioning::unpartitioned_writer::UnpartitionedWriter;
+use iceberg::{Error, ErrorKind, Result};
 
 /// High-level writer for DataFusion that handles partitioning and routing of RecordBatch data.
 ///
@@ -124,6 +124,23 @@ impl<B: IcebergWriterBuilder> TaskWriter<B> {
         schema: SchemaRef,
         partition_spec: PartitionSpecRef,
     ) -> Result<Self> {
+        // The computed partition column is found by name, so a table column with the same
+        // name would route rows by its own values and be dropped in its place.
+        if !partition_spec.is_unpartitioned()
+            && schema
+                .as_struct()
+                .fields()
+                .iter()
+                .any(|field| field.name == PROJECTED_PARTITION_VALUE_COLUMN)
+        {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                format!(
+                    "Cannot write to a partitioned table that has a column named '{PROJECTED_PARTITION_VALUE_COLUMN}': Iceberg reserves this name. Rename the column."
+                ),
+            ));
+        }
+
         let writer = if partition_spec.is_unpartitioned() {
             SupportedWriter::Unpartitioned(UnpartitionedWriter::new(writer_builder))
         } else if fanout_enabled {
@@ -399,6 +416,57 @@ mod tests {
         assert!(!data_files.is_empty());
         assert_eq!(data_files[0].record_count(), 3);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_task_writer_rejects_table_column_named_partition() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let region =
+            |id| NestedField::required(id, "region", Type::Primitive(PrimitiveType::String)).into();
+        let schema = Arc::new(
+            iceberg::spec::Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    region(1),
+                    // Has the shape and the field id of the computed partition column.
+                    NestedField::required(
+                        2,
+                        PROJECTED_PARTITION_VALUE_COLUMN,
+                        Type::Struct(iceberg::spec::StructType::new(vec![region(1000)])),
+                    )
+                    .into(),
+                ])
+                .build()?,
+        );
+        let partitioned = Arc::new(
+            PartitionSpec::builder(schema.clone())
+                .with_spec_id(1)
+                .add_partition_field("region", "region", iceberg::spec::Transform::Identity)?
+                .build()?,
+        );
+        let unpartitioned = Arc::new(PartitionSpec::builder(schema.clone()).build()?);
+
+        for fanout_enabled in [true, false] {
+            let writer_builder = create_writer_builder(&temp_dir, schema.clone())?;
+            let error = TaskWriter::try_new(
+                writer_builder,
+                fanout_enabled,
+                schema.clone(),
+                partitioned.clone(),
+            )
+            .err()
+            .expect("the column collides with the computed partition column");
+            assert_eq!(error.kind(), ErrorKind::FeatureUnsupported);
+            assert!(
+                error.to_string().contains("column named '_partition'"),
+                "{error}"
+            );
+        }
+
+        // No partition column is computed for an unpartitioned table.
+        let writer_builder = create_writer_builder(&temp_dir, schema.clone())?;
+        assert!(TaskWriter::try_new(writer_builder, true, schema, unpartitioned).is_ok());
         Ok(())
     }
 
