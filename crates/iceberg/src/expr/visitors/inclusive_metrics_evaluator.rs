@@ -79,6 +79,10 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
         nan_count.is_some() && nan_count == value_count
     }
 
+    fn contains_nans(&self, field_id: i32) -> bool {
+        self.nan_count(field_id).is_some_and(|&count| count > 0)
+    }
+
     fn contains_nulls_only(&self, field_id: i32) -> bool {
         let null_count = self.null_count(field_id);
         let value_count = self.value_count(field_id);
@@ -120,7 +124,9 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
         };
 
         if let Some(bound) = bound {
-            if cmp_fn(bound, datum) {
+            // Bounds leave NaN out, but the row filter compares floats in total order, so a
+            // NaN row can match.
+            if cmp_fn(bound, datum) || self.contains_nans(field_id) {
                 return ROWS_MIGHT_MATCH;
             }
 

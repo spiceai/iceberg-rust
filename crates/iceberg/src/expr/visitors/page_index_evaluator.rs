@@ -169,10 +169,12 @@ impl<'a> PageIndexEvaluator<'a> {
                 None => {
                     let Some(offset_index) = self.page_index.offset_index(parquet_column_index)
                     else {
-                        // A page index provider can load column and offset indexes
-                        // independently. Without offsets, we cannot construct a row
-                        // selection, so preserve correctness by skipping page pruning.
-                        return self.select_all_rows();
+                        // The reader refuses a file in which only some columns have an
+                        // offset index, so this is not reached.
+                        return Err(Error::new(
+                            ErrorKind::Unexpected,
+                            format!("Missing offset index for field id {field_id}"),
+                        ));
                     };
 
                     let count = self.calc_row_counts(offset_index);
@@ -197,8 +199,15 @@ impl<'a> PageIndexEvaluator<'a> {
         let row_selectors: Vec<_> = row_counts
             .iter()
             .zip(page_filter.iter())
-            .map(|(&row_count, &is_selected)| {
-                if is_selected {
+            .enumerate()
+            .map(|(page, (&row_count, &is_selected))| {
+                // Page bounds leave NaN out, but the row filter compares floats in total
+                // order, so a NaN row can match.
+                let contains_nans = column_index
+                    .nan_counts()
+                    .and_then(|counts| counts.get(page))
+                    .is_some_and(|&count| count > 0);
+                if is_selected || contains_nans {
                     RowSelector::select(row_count)
                 } else {
                     RowSelector::skip(row_count)
@@ -775,7 +784,7 @@ mod tests {
     use parquet::arrow::arrow_reader::{
         ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelector,
     };
-    use parquet::file::metadata::page_index::{PageIndex, RowGroupPageIndex};
+    use parquet::file::metadata::page_index::RowGroupPageIndex;
     use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
     use parquet::file::properties::WriterProperties;
     use rand::Rng;
@@ -974,44 +983,6 @@ mod tests {
         ];
 
         assert_eq!(result, expected);
-
-        Ok(())
-    }
-
-    #[test]
-    fn eval_selects_all_rows_when_column_lacks_offset_index() -> Result<()> {
-        let (metadata, _temp_file) = create_test_parquet_file()?;
-        let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
-
-        let page_index = metadata.page_index().unwrap();
-        let mut builder = page_index
-            .as_any()
-            .downcast_ref::<PageIndex>()
-            .unwrap()
-            .clone()
-            .into_builder();
-        builder.allocate_offset_indexes(1, 2);
-        builder.try_put_offset_index(page_index.offset_index(0, 1).unwrap().clone(), 0, 1)?;
-        let metadata = metadata
-            .as_ref()
-            .clone()
-            .into_builder()
-            .set_page_index(Some(Arc::new(builder.build())))
-            .build();
-
-        let filter = Reference::new("col_float")
-            .is_not_null()
-            .bind(iceberg_schema_ref.clone(), false)?;
-
-        let result = PageIndexEvaluator::eval(
-            &filter,
-            &metadata.page_index_for_row_group(0),
-            metadata.row_group(0),
-            &field_id_map,
-            iceberg_schema_ref.as_ref(),
-        )?;
-
-        assert_eq!(result, vec![RowSelector::select(4096)]);
 
         Ok(())
     }

@@ -84,6 +84,12 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         self.stats_for_field_id(field_id)?.null_count_opt()
     }
 
+    fn contains_nans(&self, field_id: i32) -> bool {
+        self.stats_for_field_id(field_id)
+            .and_then(Statistics::nan_count_opt)
+            .is_some_and(|count| count > 0)
+    }
+
     fn value_count(&self) -> u64 {
         self.row_group_metadata.num_rows() as u64
     }
@@ -177,7 +183,9 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         }?;
 
         if let Some(bound) = bound {
-            if cmp_fn(&bound, datum) {
+            // Bounds leave NaN out, but the row filter compares floats in total order, so a
+            // NaN row can match.
+            if cmp_fn(&bound, datum) || self.contains_nans(field_id) {
                 return ROW_GROUP_MIGHT_MATCH;
             }
 

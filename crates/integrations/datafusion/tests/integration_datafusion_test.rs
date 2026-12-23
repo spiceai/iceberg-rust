@@ -950,12 +950,14 @@ async fn test_insert_into_partitioned() -> Result<()> {
 }
 
 /// Creates `name` partitioned by identity on `category`, and returns a session that reads and
-/// writes it as `catalog.<namespace>.<name>` with `target_partitions` partitions.
+/// writes it as `catalog.<namespace>.<name>` with `target_partitions` partitions. The table's
+/// files are deleted when the returned directory is dropped.
 async fn partitioned_table_session(
     namespace: &str,
     name: &str,
     target_partitions: usize,
-) -> Result<(SessionContext, Arc<dyn Catalog>, TableIdent)> {
+) -> Result<(SessionContext, Arc<dyn Catalog>, TableIdent, TempDir)> {
+    let temp_dir = TempDir::new()?;
     let iceberg_catalog = get_iceberg_catalog().await;
     let namespace = NamespaceIdent::new(namespace.to_string());
     set_test_namespace(&iceberg_catalog, &namespace).await?;
@@ -973,7 +975,7 @@ async fn partitioned_table_session(
         .build();
     let creation = TableCreation::builder()
         .name(name.to_string())
-        .location(temp_path())
+        .location(temp_dir.path().to_str().unwrap().to_string())
         .schema(schema)
         .partition_spec(partition_spec)
         .properties(HashMap::new())
@@ -989,7 +991,7 @@ async fn partitioned_table_session(
         Arc::new(IcebergCatalogProvider::try_new(client.clone()).await?),
     );
     let table_ident = TableIdent::new(namespace, name.to_string());
-    Ok((ctx, client, table_ident))
+    Ok((ctx, client, table_ident, temp_dir))
 }
 
 async fn rows(ctx: &SessionContext, sql: &str) -> String {
@@ -1002,7 +1004,7 @@ async fn rows(ctx: &SessionContext, sql: &str) -> String {
 /// repartition hash disagree.
 #[tokio::test]
 async fn test_identity_partitioned_scan_joins_repartitioned_input() -> Result<()> {
-    let (ctx, _, _) = partitioned_table_session("test_bucketed_join", "t", 3).await?;
+    let (ctx, _, _, _temp_dir) = partitioned_table_session("test_bucketed_join", "t", 3).await?;
     rows(
         &ctx,
         "CREATE TABLE source AS \
@@ -1055,7 +1057,7 @@ async fn test_identity_partitioned_scan_joins_repartitioned_input() -> Result<()
 /// A provider pinned to a snapshot keeps reading it after later commits.
 #[tokio::test]
 async fn test_pinned_snapshot_is_read_after_later_commits() -> Result<()> {
-    let (ctx, client, table_ident) =
+    let (ctx, client, table_ident, _temp_dir) =
         partitioned_table_session("test_pinned_snapshot", "t", 3).await?;
     let insert = "INSERT INTO catalog.test_pinned_snapshot.t VALUES";
     rows(&ctx, &format!("{insert} (1, 'a'), (2, 'b')")).await;
@@ -1089,5 +1091,84 @@ async fn test_pinned_snapshot_is_read_after_later_commits() -> Result<()> {
     )
     .await;
     assert!(filtered.contains("| 1 |"), "{filtered}");
+    Ok(())
+}
+
+/// Parquet leaves NaN out of the bounds of a file or row group that also holds numbers, but
+/// DataFusion orders NaN after every number (and a negative NaN before), so those bounds can't
+/// rule out a NaN row.
+#[tokio::test]
+async fn test_float_bounds_do_not_drop_nan_rows() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let iceberg_catalog = get_iceberg_catalog().await;
+    let namespace = NamespaceIdent::new("test_nan_rows".to_string());
+    set_test_namespace(&iceberg_catalog, &namespace).await?;
+    for (name, value_type) in [
+        ("doubles", PrimitiveType::Double),
+        ("floats", PrimitiveType::Float),
+    ] {
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "x", Type::Primitive(value_type)).into(),
+            ])
+            .build()?;
+        let creation = TableCreation::builder()
+            .name(name.to_string())
+            .location(format!("{}/{name}", temp_dir.path().display()))
+            .schema(schema)
+            .properties(HashMap::new())
+            .build();
+        iceberg_catalog.create_table(&namespace, creation).await?;
+    }
+
+    let client: Arc<dyn Catalog> = Arc::new(iceberg_catalog);
+    // One partition, so each insert writes one file.
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    ctx.register_catalog(
+        "catalog",
+        Arc::new(IcebergCatalogProvider::try_new(client).await?),
+    );
+
+    for (name, sql_type) in [("doubles", "DOUBLE"), ("floats", "FLOAT")] {
+        let table = format!("catalog.test_nan_rows.{name}");
+        for (file, values) in [
+            ("negative_zero", "(1, '-0.0'), (2, 'NaN'), (NULL, NULL)"),
+            ("positive_zero", "(3, '0.0'), (4, '-NaN'), (NULL, NULL)"),
+        ] {
+            rows(
+                &ctx,
+                &format!(
+                    "CREATE TABLE {name}_{file} AS SELECT CAST(column1 AS INT) AS id, \
+                     CAST(column2 AS {sql_type}) AS x FROM (VALUES {values})"
+                ),
+            )
+            .await;
+            rows(
+                &ctx,
+                &format!("INSERT INTO {table} SELECT * FROM {name}_{file}"),
+            )
+            .await;
+        }
+
+        for (predicate, id) in [
+            ("x >= 0.0", 2),
+            ("x > 5.0", 2),
+            ("x <= -0.0", 4),
+            ("x < -5.0", 4),
+        ] {
+            let ids = rows(
+                &ctx,
+                &format!("SELECT id FROM {table} WHERE {predicate} AND id IN (2, 4)"),
+            )
+            .await;
+            assert_eq!(
+                ids,
+                format!("+----+\n| id |\n+----+\n| {id}  |\n+----+"),
+                "{name}: {predicate}"
+            );
+        }
+    }
     Ok(())
 }

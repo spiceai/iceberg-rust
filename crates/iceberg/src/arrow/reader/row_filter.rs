@@ -215,7 +215,7 @@ mod tests {
 
     use arrow_array::cast::AsArray;
     use arrow_array::{
-        ArrayRef, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        ArrayRef, Float64Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
@@ -1129,8 +1129,9 @@ mod tests {
 
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
-            // Disabling page statistics
+            // Without statistics there is no column index
             .set_statistics_enabled(EnabledStatistics::None)
+            .set_offset_index_disabled(true)
             .build();
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
@@ -1150,15 +1151,16 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
-        // Truly exercising a file without column/offset index
+        // Truly exercising a file without column/offset index. The footer says where the
+        // indexes are, so this doesn't depend on whether the reader loads them.
         {
             use parquet::file::reader::{FileReader, SerializedFileReader};
             let f = File::open(&file_path).unwrap();
             let rdr = SerializedFileReader::new(f).unwrap();
-            assert!(
-                rdr.metadata().page_index().is_none(),
-                "test fixture must produce a file without a column index"
-            );
+            for column in rdr.metadata().row_group(0).columns() {
+                assert_eq!(column.column_index_offset(), None);
+                assert_eq!(column.offset_index_offset(), None);
+            }
         }
 
         // Predicate: id > 2
@@ -1239,6 +1241,7 @@ mod tests {
         let pos_del_props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .set_statistics_enabled(EnabledStatistics::None)
+            .set_offset_index_disabled(true)
             .build();
 
         let pos_del_file = File::create(&pos_del_path).unwrap();
@@ -1315,5 +1318,97 @@ mod tests {
             vec![2, 4, 5],
             "positional deletes must be applied correctly even when page indexes are absent"
         );
+    }
+
+    /// Reads `x` from a file whose pages hold two values each, with page pruning on or off.
+    async fn read_two_row_pages(
+        values: Vec<f64>,
+        predicate: Predicate,
+        row_selection_enabled: bool,
+    ) -> Vec<f64> {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "x", Type::Primitive(PrimitiveType::Double)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("x", DataType::Float64, false)
+                .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]),
+        ]));
+        let pages = values.len() / 2;
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Float64Array::from(
+            values,
+        ))])
+        .unwrap();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = format!("{}/data.parquet", tmp_dir.path().to_str().unwrap());
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .build();
+        let file = File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, arrow_schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+        let page_index = metadata.page_index().unwrap();
+        assert!(page_index.column_index(0, 0).is_some());
+        let offset_index = page_index.offset_index(0, 0).unwrap();
+        assert_eq!(offset_index.page_locations().len(), pages);
+
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&file_path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(file_path)
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema.clone())
+            .with_project_field_ids(vec![1])
+            .with_predicate(Some(predicate.bind(schema, false).unwrap()))
+            .with_case_sensitive(false)
+            .build()
+            .unwrap();
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_row_selection_enabled(row_selection_enabled)
+            .build()
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|b| {
+                let x = b
+                    .column(0)
+                    .as_primitive::<arrow_array::types::Float64Type>();
+                x.values().to_vec()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_page_pruning_keeps_nan_rows() {
+        // The maximum of the first page is 1.0: Parquet leaves NaN out of the bounds of a page
+        // that also holds numbers.
+        let values = vec![1.0, f64::NAN, f64::NAN, f64::NAN, 2.0, 2.0, 10.0, 10.0];
+        for row_selection_enabled in [false, true] {
+            let read = read_two_row_pages(
+                values.clone(),
+                Reference::new("x").greater_than(Datum::double(5.0)),
+                row_selection_enabled,
+            )
+            .await;
+            assert_eq!(
+                format!("{read:?}"),
+                "[NaN, NaN, NaN, 10.0, 10.0]",
+                "row_selection_enabled: {row_selection_enabled}"
+            );
+        }
     }
 }
