@@ -48,7 +48,9 @@ Upstream's `0.11.x` has nine commits after the merge point, `v0.11.0` among them
 | NaN is left out of column bounds, from [#3539](https://github.com/apache/iceberg-rust/pull/3539) | Parquet 60 writes a NaN minimum and maximum for a column chunk that is all NaN, and they become the bounds of the data file | `test_min_max_aggregator_skips_nan_bounds` |
 | The internal `_partition` column is removed before a batch is written, as [apache/datafusion-iceberg](https://github.com/apache/datafusion-iceberg) does in `344c0d7` | `INSERT` into a partitioned table fails | `test_insert_into_partitioned` |
 | A partitioned write is refused when the table has its own column named `_partition` | With matching field ids, the table's column is removed in place of the computed one, and rows go to the wrong partition | `test_task_writer_rejects_table_column_named_partition` |
-| A file, row group or page known to hold NaN is not skipped by its float bounds in `<`, `<=`, `>`, `>=` | Parquet 60 keeps a maximum of `-0.0` (59 wrote `0.0`) and keeps the page index when a page is all NaN, so `x >= 0.0` or `x > 5` loses NaN rows it returned before | `test_float_bounds_do_not_drop_nan_rows`, `test_page_pruning_keeps_nan_rows` |
+| A file, row group or page known to hold NaN is not skipped by its float bounds when a NaN row can match | Parquet 60 keeps a maximum of `-0.0` (59 wrote `0.0`) and keeps the page index when a page is all NaN, so `x >= 0.0` or `x > 5` loses NaN rows it returned before | `test_float_bounds_do_not_drop_nan_rows`, `test_page_pruning_keeps_nan_rows` |
+| `NOT` is rewritten before the reader prunes, from [#3416](https://github.com/apache/iceberg-rust/pull/3416) | A scan task built by a caller with `NOT (x > 5)` loses the rows next to a NaN | `test_not_predicate_keeps_rows_next_to_nan` |
+| A page whose bounds cannot be compared with the predicate is kept, from [#3507](https://github.com/apache/iceberg-rust/pull/3507) | Parquet 60 keeps the page index when a page is all NaN, so page pruning loses matching rows of a column promoted from `float` to `double` | `test_page_pruning_keeps_rows_of_a_promoted_float_column` |
 | A partitioned scan stays aligned with DataFusion's own hash repartitioning (no change needed) | A join on the partition column loses rows | `test_identity_partitioned_scan_joins_repartitioned_input` |
 
 The arrow-rs and DataFusion pins in `Cargo.toml` are heads of open pull requests
@@ -91,7 +93,7 @@ commits before this line is released.
 | `3661bba17` | 2026-10-05 | chore: regenerate the public API snapshots | present |  |
 | `e02547cb4` | 2026-10-05 | test(rest): add an opt-in SigV4 end-to-end test against AWS Glue | present |  |
 | `1232cf4fc` | 2026-10-05 | ci: pin datafusion-python to 52.* and fix a typo flagged by lint | superseded | By `d4548e60c`, which moves the pin to 56. The typo fix stays. |
-| `504e00cdb` | 2026-10-05 | build: pin DataFusion at 27351ab0 (55.2.0-rc1, spiceai/datafusion#248) | superseded | By `0c57f2957`, then `7b91b6190`. |
+| `504e00cdb` | 2026-10-05 | build: pin DataFusion at 27351ab0 (55.2.0-rc1, spiceai/datafusion#248) | superseded | By `7b91b6190`. |
 | `7735caa2d` | 2026-10-05 | feat(datafusion): expose IcebergTableProvider's catalog and table identifier (#49) | present |  |
 | `07226ce51` | 2026-10-10 | fix(datafusion): decode IcebergTableScan batches at the session batch_size | present |  |
 | `cfe9899d2` | 2026-10-12 | chore(datafusion): update the public API for IcebergTableScan::execute's context parameter | present |  |
