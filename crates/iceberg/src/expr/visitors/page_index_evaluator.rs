@@ -402,7 +402,9 @@ impl<'a> PageIndexEvaluator<'a> {
                 let bound = if use_lower_bound { min } else { max };
 
                 if let Some(bound) = bound {
-                    if cmp_fn(&bound, datum) {
+                    // A bound that can't be compared with the literal (e.g. a file column
+                    // narrower than the field type) might match.
+                    if bound.partial_cmp(datum).is_none() || cmp_fn(&bound, datum) {
                         return Ok(true);
                     }
 
@@ -743,11 +745,13 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
                         // if all values are outside the bounds, no rows can match
                         return Ok(false);
                     }
-                    (Some(min), _) if !literals.iter().any(|datum| datum.ge(&min)) => {
+                    // `all(lt)` rather than `!any(ge)`, so that a bound that can't be compared
+                    // with the literals keeps the page.
+                    (Some(min), _) if literals.iter().all(|datum| datum.lt(&min)) => {
                         // if no values are within the min bound, no rows can match
                         return Ok(false);
                     }
-                    (_, Some(max)) if !literals.iter().any(|datum| datum.le(&max)) => {
+                    (_, Some(max)) if literals.iter().all(|datum| datum.gt(&max)) => {
                         // if no values are within the max bound, no rows can match
                         return Ok(false);
                     }

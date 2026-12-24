@@ -311,6 +311,11 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             return ROW_GROUP_CANT_MATCH;
         }
 
+        if self.contains_nans(field_id) && datum.is_nan() {
+            // Bounds leave NaN out.
+            return ROW_GROUP_MIGHT_MATCH;
+        }
+
         if let Some(lower_bound) = self.min_value(field_id)? {
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds.
@@ -487,6 +492,11 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
 
         if literals.len() > IN_PREDICATE_LIMIT {
             // skip evaluating the predicate if the number of values is too big
+            return ROW_GROUP_MIGHT_MATCH;
+        }
+
+        if self.contains_nans(field_id) && literals.iter().any(Datum::is_nan) {
+            // Bounds leave NaN out.
             return ROW_GROUP_MIGHT_MATCH;
         }
 

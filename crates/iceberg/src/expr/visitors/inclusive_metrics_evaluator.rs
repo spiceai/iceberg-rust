@@ -264,6 +264,11 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             return ROWS_CANNOT_MATCH;
         }
 
+        if self.contains_nans(field_id) && datum.is_nan() {
+            // Bounds leave NaN out.
+            return ROWS_MIGHT_MATCH;
+        }
+
         if let Some(lower_bound) = self.lower_bound(field_id) {
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds.
@@ -440,6 +445,11 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
 
         if literals.len() > IN_PREDICATE_LIMIT {
             // skip evaluating the predicate if the number of values is too big
+            return ROWS_MIGHT_MATCH;
+        }
+
+        if self.contains_nans(field_id) && literals.iter().any(Datum::is_nan) {
+            // Bounds leave NaN out.
             return ROWS_MIGHT_MATCH;
         }
 

@@ -1157,6 +1157,8 @@ async fn test_float_bounds_do_not_drop_nan_rows() -> Result<()> {
             ("x > 5.0", 2),
             ("x <= -0.0", 4),
             ("x < -5.0", 4),
+            ("x = CAST('NaN' AS DOUBLE)", 2),
+            ("x IN (0.0, 1.0, 2.0, CAST('NaN' AS DOUBLE))", 2),
         ] {
             let ids = rows(
                 &ctx,

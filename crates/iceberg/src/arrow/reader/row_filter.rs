@@ -215,7 +215,8 @@ mod tests {
 
     use arrow_array::cast::AsArray;
     use arrow_array::{
-        ArrayRef, Float64Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
+        RecordBatch, StringArray,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
@@ -1477,9 +1478,10 @@ mod tests {
         );
     }
 
-    /// Reads `x` from a file whose pages hold two values each, with page pruning on or off.
+    /// Reads the double column `x` from a file whose pages hold two values each, with page
+    /// pruning on or off.
     async fn read_two_row_pages(
-        values: Vec<f64>,
+        values: ArrayRef,
         predicate: Predicate,
         row_selection_enabled: bool,
     ) -> Vec<f64> {
@@ -1493,14 +1495,11 @@ mod tests {
                 .unwrap(),
         );
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("x", DataType::Float64, false)
+            Field::new("x", values.data_type().clone(), false)
                 .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]),
         ]));
         let pages = values.len() / 2;
-        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Float64Array::from(
-            values,
-        ))])
-        .unwrap();
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![values]).unwrap();
 
         let tmp_dir = TempDir::new().unwrap();
         let file_path = format!("{}/data.parquet", tmp_dir.path().to_str().unwrap());
@@ -1556,7 +1555,7 @@ mod tests {
         let values = vec![1.0, f64::NAN, f64::NAN, f64::NAN, 2.0, 2.0, 10.0, 10.0];
         for row_selection_enabled in [false, true] {
             let read = read_two_row_pages(
-                values.clone(),
+                Arc::new(Float64Array::from(values.clone())),
                 Reference::new("x").greater_than(Datum::double(5.0)),
                 row_selection_enabled,
             )
@@ -1567,5 +1566,41 @@ mod tests {
                 "row_selection_enabled: {row_selection_enabled}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_page_pruning_keeps_rows_of_a_promoted_float_column() {
+        // The file was written before `x` was promoted from float to double.
+        let values = vec![f32::NAN, f32::NAN, 1.0, 1.0, 10.0, 10.0];
+        for predicate in [
+            Reference::new("x").greater_than(Datum::double(5.0)),
+            Reference::new("x").is_in([Datum::double(10.0), Datum::double(f64::NAN)]),
+        ] {
+            for row_selection_enabled in [false, true] {
+                let read = read_two_row_pages(
+                    Arc::new(Float32Array::from(values.clone())),
+                    predicate.clone(),
+                    row_selection_enabled,
+                )
+                .await;
+                assert_eq!(
+                    format!("{read:?}"),
+                    "[NaN, NaN, 10.0, 10.0]",
+                    "{predicate}, row_selection_enabled: {row_selection_enabled}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_not_predicate_keeps_rows_next_to_nan() {
+        let predicate = !Reference::new("x").greater_than(Datum::double(5.0));
+        let read = read_two_row_pages(
+            Arc::new(Float64Array::from(vec![1.0, f64::NAN])),
+            predicate,
+            false,
+        )
+        .await;
+        assert_eq!(read, vec![1.0]);
     }
 }
