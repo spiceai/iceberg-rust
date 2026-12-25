@@ -55,7 +55,7 @@ Upstream's `0.11.x` has nine commits after the merge point, `v0.11.0` among them
 
 The arrow-rs and DataFusion pins in `Cargo.toml` are heads of open pull requests
 ([spiceai/arrow-rs#42](https://github.com/spiceai/arrow-rs/pull/42),
-[spiceai/datafusion#357](https://github.com/spiceai/datafusion/pull/357)). Move them to the merged
+[spiceai/datafusion#371](https://github.com/spiceai/datafusion/pull/371)). Move them to the merged
 commits before this line is released.
 
 ## Every commit
