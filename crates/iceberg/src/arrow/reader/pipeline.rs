@@ -611,8 +611,11 @@ impl FileScanTaskReader {
             record_batch_stream_builder = record_batch_stream_builder.with_row_filter(row_filter);
 
             if self.row_group_filtering_enabled {
+                // The row group evaluator can't negate a "might match", and a FileScanTask built
+                // outside TableScan can carry NOT. The row filter keeps the original: over a
+                // column the file doesn't have, NOT(x = 5) and x != 5 select different rows.
                 let predicate_filtered_row_groups = ArrowReader::get_selected_row_group_indices(
-                    &predicate,
+                    &predicate.clone().rewrite_not(),
                     record_batch_stream_builder.metadata(),
                     &field_id_map,
                     task.schema(),

@@ -105,15 +105,20 @@ impl ArrowReader {
         field_id_map: &HashMap<i32, usize>,
         snapshot_schema: &Schema,
     ) -> Result<Option<RowSelection>> {
-        let Some(column_index) = parquet_metadata.column_index() else {
-            tracing::debug!("ColumnIndex was absent while reading this file");
+        let Some(page_index) = parquet_metadata.page_index() else {
+            tracing::debug!("PageIndex was absent while reading this file");
             return Ok(None);
         };
 
-        let Some(offset_index) = parquet_metadata.offset_index() else {
+        if !page_index.has_column_indexes() {
+            tracing::debug!("ColumnIndex was absent while reading this file");
+            return Ok(None);
+        }
+
+        if !page_index.has_offset_indexes() {
             tracing::debug!("OffsetIndex was absent while reading this file");
             return Ok(None);
-        };
+        }
 
         // If all row groups were filtered out, return an empty RowSelection (select no rows)
         //
@@ -125,14 +130,8 @@ impl ArrowReader {
 
         let mut selected_row_groups_idx = 0;
 
-        let page_index = column_index
-            .iter()
-            .enumerate()
-            .zip(offset_index)
-            .zip(parquet_metadata.row_groups());
-
         let mut results = Vec::new();
-        for (((idx, column_index), offset_index), row_group_metadata) in page_index {
+        for (idx, row_group_metadata) in parquet_metadata.row_groups().iter().enumerate() {
             if let Some(selected_row_groups) = selected_row_groups {
                 // skip row groups that aren't present in selected_row_groups
                 if idx == selected_row_groups[selected_row_groups_idx] {
@@ -144,8 +143,7 @@ impl ArrowReader {
 
             let selections_for_page = PageIndexEvaluator::eval(
                 predicate,
-                column_index,
-                offset_index,
+                &parquet_metadata.page_index_for_row_group(idx),
                 row_group_metadata,
                 field_id_map,
                 snapshot_schema,
@@ -217,12 +215,14 @@ mod tests {
 
     use arrow_array::cast::AsArray;
     use arrow_array::{
-        ArrayRef, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
+        RecordBatch, StringArray,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use parquet::basic::Compression;
+    use parquet::file::metadata::page_index::PageIndexProvider;
     use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use parquet::schema::parser::parse_message_type;
@@ -235,7 +235,8 @@ mod tests {
     use crate::io::FileIO;
     use crate::scan::{FileScanTask, FileScanTaskDeleteFile, FileScanTaskStream};
     use crate::spec::{
-        DataContentType, DataFileFormat, Datum, NestedField, PrimitiveType, Schema, SchemaRef, Type,
+        DataContentType, DataFileFormat, Datum, Literal, NestedField, PrimitiveType, Schema,
+        SchemaRef, Type,
     };
 
     async fn test_perform_read(
@@ -879,13 +880,52 @@ mod tests {
         Arc::new(ParquetMetaDataBuilder::new(file_meta).build())
     }
 
+    #[derive(Debug)]
+    struct TestPageIndexProvider {
+        has_column_indexes: bool,
+        has_offset_indexes: bool,
+    }
+
+    impl PageIndexProvider for TestPageIndexProvider {
+        fn has_offset_indexes(&self) -> bool {
+            self.has_offset_indexes
+        }
+
+        fn has_column_indexes(&self) -> bool {
+            self.has_column_indexes
+        }
+
+        fn column_index(
+            &self,
+            _: usize,
+            _: usize,
+        ) -> Option<&parquet::file::page_index::column_index::ColumnIndexMetaData> {
+            None
+        }
+
+        fn offset_index(
+            &self,
+            _: usize,
+            _: usize,
+        ) -> Option<&parquet::file::page_index::offset_index::OffsetIndexMetaData> {
+            None
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
     fn metadata_column_index_only() -> Arc<ParquetMetaData> {
         let msg_type = parse_message_type("message schema { REQUIRED INT32 x; }").unwrap();
         let schema_desc = Arc::new(SchemaDescriptor::new(Arc::new(msg_type)));
         let file_meta = FileMetaData::new(2, 0, None, None, schema_desc, None);
         Arc::new(
             ParquetMetaDataBuilder::new(file_meta)
-                .set_column_index(Some(vec![]))
+                .set_page_index(Some(Arc::new(TestPageIndexProvider {
+                    has_column_indexes: true,
+                    has_offset_indexes: false,
+                })))
                 .build(),
         )
     }
@@ -896,14 +936,88 @@ mod tests {
         let file_meta = FileMetaData::new(2, 0, None, None, schema_desc, None);
         Arc::new(
             ParquetMetaDataBuilder::new(file_meta)
-                .set_column_index(Some(vec![]))
-                .set_offset_index(Some(vec![]))
+                .set_page_index(Some(Arc::new(TestPageIndexProvider {
+                    has_column_indexes: true,
+                    has_offset_indexes: true,
+                })))
                 .build(),
         )
     }
 
-    /// Testing suite regarding: https://github.com/apache/iceberg-rust/issues/2452
-    /// Testing when: both indices are absent, some present, both present
+    /// A `FileScanTask` built or deserialized outside `TableScan` carries an
+    /// un-normalized predicate, so a raw `Not(...)` can reach the reader.
+    #[tokio::test]
+    async fn test_not_predicate_read_returns_matching_rows() {
+        use arrow_array::Int32Array;
+
+        let schema = int_schema();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("x", DataType::Int32, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+        ]));
+
+        let tmp_dir = TempDir::new().unwrap();
+        let table_location = tmp_dir.path().to_str().unwrap().to_string();
+        let file_path = format!("{table_location}/not_pred.parquet");
+
+        let file = File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, arrow_schema.clone(), None).unwrap();
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Int32Array::from(
+            (0..=10).collect::<Vec<i32>>(),
+        ))])
+        .unwrap();
+        writer.write(&batch).expect("Writing batch");
+        writer.close().unwrap();
+
+        // NOT(x > 5) == x <= 5, bound without rewriting, as a non-TableScan caller
+        // would supply it.
+        let predicate = (!Reference::new("x").greater_than(Datum::int(5)))
+            .bind(schema.clone(), false)
+            .unwrap();
+        assert!(
+            matches!(predicate, BoundPredicate::Not(_)),
+            "test must drive a raw Not(...) node"
+        );
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_row_group_filtering_enabled(true)
+            .build();
+
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&file_path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(file_path)
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema.clone())
+            .with_project_field_ids(vec![1])
+            .with_predicate(Some(predicate))
+            .with_case_sensitive(false)
+            .build()
+            .unwrap();
+
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        let batches = reader
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap();
+
+        let mut values = Vec::new();
+        for batch in &batches {
+            let col = batch
+                .column(0)
+                .as_primitive::<arrow_array::types::Int32Type>();
+            values.extend(col.values().iter().copied());
+        }
+
+        assert_eq!(values, (0..=5).collect::<Vec<i32>>());
+    }
+
     #[test]
     fn test_absent_column_index_returns_ok_none() {
         let schema = int_schema();
@@ -1089,8 +1203,9 @@ mod tests {
 
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
-            // Disabling page statistics
+            // Without statistics there is no column index
             .set_statistics_enabled(EnabledStatistics::None)
+            .set_offset_index_disabled(true)
             .build();
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
@@ -1110,19 +1225,16 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
-        // Truly exercising a file without column/offset index
+        // Truly exercising a file without column/offset index. The footer says where the
+        // indexes are, so this doesn't depend on whether the reader loads them.
         {
             use parquet::file::reader::{FileReader, SerializedFileReader};
             let f = File::open(&file_path).unwrap();
             let rdr = SerializedFileReader::new(f).unwrap();
-            assert!(
-                rdr.metadata().column_index().is_none(),
-                "test fixture must produce a file without a column index"
-            );
-            assert!(
-                rdr.metadata().offset_index().is_none(),
-                "test fixture must a product a file without offset index"
-            )
+            for column in rdr.metadata().row_group(0).columns() {
+                assert_eq!(column.column_index_offset(), None);
+                assert_eq!(column.offset_index_offset(), None);
+            }
         }
 
         // Predicate: id > 2
@@ -1203,6 +1315,7 @@ mod tests {
         let pos_del_props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .set_statistics_enabled(EnabledStatistics::None)
+            .set_offset_index_disabled(true)
             .build();
 
         let pos_del_file = File::create(&pos_del_path).unwrap();
@@ -1279,5 +1392,194 @@ mod tests {
             vec![2, 4, 5],
             "positional deletes must be applied correctly even when page indexes are absent"
         );
+    }
+
+    /// Reads the double column `x` from a file whose pages hold two values each, with page
+    /// pruning on or off.
+    async fn read_two_row_pages(
+        values: ArrayRef,
+        predicate: Predicate,
+        row_selection_enabled: bool,
+    ) -> Vec<f64> {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "x", Type::Primitive(PrimitiveType::Double)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("x", values.data_type().clone(), false)
+                .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]),
+        ]));
+        let pages = values.len() / 2;
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![values]).unwrap();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = format!("{}/data.parquet", tmp_dir.path().to_str().unwrap());
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .build();
+        let file = File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, arrow_schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+        let page_index = metadata.page_index().unwrap();
+        assert!(page_index.column_index(0, 0).is_some());
+        let offset_index = page_index.offset_index(0, 0).unwrap();
+        assert_eq!(offset_index.page_locations().len(), pages);
+
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&file_path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(file_path)
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema.clone())
+            .with_project_field_ids(vec![1])
+            .with_predicate(Some(predicate.bind(schema, false).unwrap()))
+            .with_case_sensitive(false)
+            .build()
+            .unwrap();
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_row_selection_enabled(row_selection_enabled)
+            .build()
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|b| {
+                let x = b
+                    .column(0)
+                    .as_primitive::<arrow_array::types::Float64Type>();
+                x.values().to_vec()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_page_pruning_keeps_nan_rows() {
+        // The maximum of the first page is 1.0: Parquet leaves NaN out of the bounds of a page
+        // that also holds numbers.
+        let values = vec![1.0, f64::NAN, f64::NAN, f64::NAN, 2.0, 2.0, 10.0, 10.0];
+        for row_selection_enabled in [false, true] {
+            let read = read_two_row_pages(
+                Arc::new(Float64Array::from(values.clone())),
+                Reference::new("x").greater_than(Datum::double(5.0)),
+                row_selection_enabled,
+            )
+            .await;
+            assert_eq!(
+                format!("{read:?}"),
+                "[NaN, NaN, NaN, 10.0, 10.0]",
+                "row_selection_enabled: {row_selection_enabled}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_page_pruning_keeps_rows_of_a_promoted_float_column() {
+        // The file was written before `x` was promoted from float to double.
+        let values = vec![f32::NAN, f32::NAN, 1.0, 1.0, 10.0, 10.0];
+        for predicate in [
+            Reference::new("x").greater_than(Datum::double(5.0)),
+            Reference::new("x").is_in([Datum::double(10.0), Datum::double(f64::NAN)]),
+        ] {
+            for row_selection_enabled in [false, true] {
+                let read = read_two_row_pages(
+                    Arc::new(Float32Array::from(values.clone())),
+                    predicate.clone(),
+                    row_selection_enabled,
+                )
+                .await;
+                assert_eq!(
+                    format!("{read:?}"),
+                    "[NaN, NaN, 10.0, 10.0]",
+                    "{predicate}, row_selection_enabled: {row_selection_enabled}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_not_predicate_keeps_rows_next_to_nan() {
+        let predicate = !Reference::new("x").greater_than(Datum::double(5.0));
+        let read = read_two_row_pages(
+            Arc::new(Float64Array::from(vec![1.0, f64::NAN])),
+            predicate,
+            false,
+        )
+        .await;
+        assert_eq!(read, vec![1.0]);
+    }
+
+    #[tokio::test]
+    async fn test_not_predicate_on_a_column_missing_from_the_file() {
+        // `y` was added, with a default of 7, after the file was written.
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "x", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(2, "y", Type::Primitive(PrimitiveType::Int))
+                        .with_initial_default(Literal::int(7))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("x", DataType::Int32, false)
+                .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]),
+        ]));
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = format!("{}/data.parquet", tmp_dir.path().to_str().unwrap());
+        let file = File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, arrow_schema.clone(), None).unwrap();
+        let ids = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+        writer
+            .write(&RecordBatch::try_new(arrow_schema, vec![ids]).unwrap())
+            .unwrap();
+        writer.close().unwrap();
+
+        let predicate = (!Reference::new("y").equal_to(Datum::int(5)))
+            .or(Reference::new("x").equal_to(Datum::int(1)));
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&file_path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(file_path)
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema.clone())
+            .with_project_field_ids(vec![1])
+            .with_predicate(Some(predicate.bind(schema, false).unwrap()))
+            .with_case_sensitive(false)
+            .build()
+            .unwrap();
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        let batches = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_row_group_filtering_enabled(true)
+            .build()
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                let x = b.column(0).as_primitive::<arrow_array::types::Int32Type>();
+                x.values().to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
     }
 }

@@ -61,7 +61,7 @@ jobs:
           tool: taplo@0.9.3,cargo-machete@0.7.0
 
       - name: Check License Header
-        uses: apache/skywalking-eyes/header@61275cc80d0798a405cb070f7d3a8aaf7cf2c2c1 # v0.8.0
+        uses: apache/skywalking-eyes/header@45b701130730bff3124c5dfdd767cb81a6bd058f # v0.8.0 + SHA-pinned nested setup-go
 
       - name: Check toml format
         run: taplo fmt --check

@@ -84,6 +84,12 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         self.stats_for_field_id(field_id)?.null_count_opt()
     }
 
+    fn contains_nans(&self, field_id: i32) -> bool {
+        self.stats_for_field_id(field_id)
+            .and_then(Statistics::nan_count_opt)
+            .is_some_and(|count| count > 0)
+    }
+
     fn value_count(&self) -> u64 {
         self.row_group_metadata.num_rows() as u64
     }
@@ -177,7 +183,9 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         }?;
 
         if let Some(bound) = bound {
-            if cmp_fn(&bound, datum) {
+            // Bounds leave NaN out, but the row filter compares floats in total order, so a
+            // NaN row can match.
+            if cmp_fn(&bound, datum) || self.contains_nans(field_id) {
                 return ROW_GROUP_MIGHT_MATCH;
             }
 
@@ -207,8 +215,14 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
         Ok(lhs || rhs)
     }
 
-    fn not(&mut self, inner: bool) -> Result<bool> {
-        Ok(!inner)
+    fn not(&mut self, _: bool) -> Result<bool> {
+        // Negating a conservative "might match" bound is unsound (it can turn into
+        // "can't match" and prune row groups that do match), so NOT must be
+        // rewritten out of the predicate before it reaches this evaluator.
+        Err(Error::new(
+            ErrorKind::Unexpected,
+            "NOT unsupported at this point. NOT-rewrite should be performed first",
+        ))
     }
 
     fn is_null(&mut self, reference: &BoundReference, _predicate: &BoundPredicate) -> Result<bool> {
@@ -295,6 +309,11 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
 
         if self.contains_nulls_only(field_id) {
             return ROW_GROUP_CANT_MATCH;
+        }
+
+        if self.contains_nans(field_id) && datum.is_nan() {
+            // Bounds leave NaN out.
+            return ROW_GROUP_MIGHT_MATCH;
         }
 
         if let Some(lower_bound) = self.min_value(field_id)? {
@@ -476,6 +495,11 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             return ROW_GROUP_MIGHT_MATCH;
         }
 
+        if self.contains_nans(field_id) && literals.iter().any(Datum::is_nan) {
+            // Bounds leave NaN out.
+            return ROW_GROUP_MIGHT_MATCH;
+        }
+
         if let Some(lower_bound) = self.min_value(field_id)? {
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
@@ -531,9 +555,9 @@ mod tests {
     use rand::Rng;
 
     use super::RowGroupMetricsEvaluator;
-    use crate::Result;
     use crate::expr::{Bind, Reference};
     use crate::spec::{Datum, NestedField, PrimitiveType, Schema, Type};
+    use crate::{ErrorKind, Result};
 
     #[test]
     fn eval_matches_no_rows_for_empty_row_group() -> Result<()> {
@@ -575,6 +599,32 @@ mod tests {
         )?;
 
         assert!(result);
+
+        Ok(())
+    }
+
+    #[test]
+    fn eval_error_for_not_predicate_requires_rewrite() -> Result<()> {
+        // The evaluator cannot soundly negate a conservative bound, so a NOT node
+        // that reaches it (one that was not rewritten away first) is rejected
+        // rather than silently mispruning a matching row group.
+        let row_group_metadata = create_row_group_metadata(1, 1, None, 1, None)?;
+
+        let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
+
+        let filter = (!Reference::new("col_float").greater_than(Datum::float(5.0_f32)))
+            .bind(iceberg_schema_ref.clone(), false)?;
+
+        let err = RowGroupMetricsEvaluator::eval(
+            &filter,
+            &row_group_metadata,
+            &field_id_map,
+            iceberg_schema_ref.as_ref(),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert!(err.message().contains("NOT"));
 
         Ok(())
     }
