@@ -146,7 +146,15 @@ fn to_iceberg_predicate(expr: &Expr) -> TransformedResult {
                 // can create erroneous predicates.
                 return TransformedResult::NotTransformed;
             }
-            to_iceberg_predicate(&c.expr)
+            let inner = to_iceberg_predicate(&c.expr);
+            // A timestamp cast can change units. Binding a nanosecond literal to a
+            // microsecond column would compare the same integer in microseconds.
+            if matches!(c.field.data_type(), DataType::Timestamp(..))
+                && matches!(inner, TransformedResult::Column(_))
+            {
+                return TransformedResult::NotTransformed;
+            }
+            inner
         }
         Expr::Like(Like {
             negated,
