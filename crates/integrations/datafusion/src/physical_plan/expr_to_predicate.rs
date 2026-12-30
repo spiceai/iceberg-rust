@@ -146,7 +146,15 @@ fn to_iceberg_predicate(expr: &Expr) -> TransformedResult {
                 // can create erroneous predicates.
                 return TransformedResult::NotTransformed;
             }
-            to_iceberg_predicate(&c.expr)
+            let inner = to_iceberg_predicate(&c.expr);
+            // A timestamp cast can change units. Binding a nanosecond literal to a
+            // microsecond column would compare the same integer in microseconds.
+            if matches!(c.field.data_type(), DataType::Timestamp(..))
+                && matches!(inner, TransformedResult::Column(_))
+            {
+                return TransformedResult::NotTransformed;
+            }
+            inner
         }
         Expr::Like(Like {
             negated,
@@ -643,6 +651,31 @@ mod tests {
         let expected_predicate =
             Reference::new("ts").greater_than_or_equal_to(Datum::string("2023-01-05T00:00:00"));
         assert_eq!(predicate, expected_predicate);
+    }
+
+    #[test]
+    fn test_timestamp_column_cast_is_not_pushed_down() {
+        use datafusion::common::ScalarValue;
+        use datafusion::prelude::{cast, col, lit};
+
+        let utc = Some("UTC".into());
+        let seen = cast(
+            col("seen"),
+            DataType::Timestamp(TimeUnit::Nanosecond, utc.clone()),
+        );
+        let bound = lit(ScalarValue::TimestampNanosecond(Some(1_000_000_500), utc));
+
+        assert_eq!(
+            convert_filters_to_predicate(&[seen.gt_eq(bound.clone())]),
+            None
+        );
+        assert_eq!(
+            convert_filters_to_predicate(&[col("seen_ns").gt_eq(bound)]),
+            Some(
+                Reference::new("seen_ns")
+                    .greater_than_or_equal_to(Datum::timestamp_nanos(1_000_000_500))
+            )
+        );
     }
 
     #[test]
