@@ -646,6 +646,31 @@ mod tests {
     }
 
     #[test]
+    fn test_timestamp_column_cast_is_not_pushed_down() {
+        use datafusion::common::ScalarValue;
+        use datafusion::prelude::{cast, col, lit};
+
+        let utc = Some("UTC".into());
+        let seen = cast(
+            col("seen"),
+            DataType::Timestamp(TimeUnit::Nanosecond, utc.clone()),
+        );
+        let bound = lit(ScalarValue::TimestampNanosecond(Some(1_000_000_500), utc));
+
+        assert_eq!(
+            convert_filters_to_predicate(&[seen.gt_eq(bound.clone())]),
+            None
+        );
+        assert_eq!(
+            convert_filters_to_predicate(&[col("seen_ns").gt_eq(bound)]),
+            Some(
+                Reference::new("seen_ns")
+                    .greater_than_or_equal_to(Datum::timestamp_nanos(1_000_000_500))
+            )
+        );
+    }
+
+    #[test]
     fn test_predicate_conversion_with_date_cast() {
         let sql = "ts >= date '2023-01-05T11:00:00'";
         let predicate = convert_to_iceberg_predicate(sql);
